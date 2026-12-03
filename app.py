@@ -123,7 +123,7 @@ def gemini_key() -> str | None:
     return key or os.getenv("GEMINI_API_KEY")
 
 
-DEFAULT_MODELS = "gemini-3.1-flash-lite-preview, gemini-flash-latest, gemini-3.5-flash-lite"
+DEFAULT_MODELS = "gemini-3.5-flash-lite, gemini-flash-latest"
 RETRYABLE = ("503", "unavailable", "429", "resource_exhausted", "504", "deadline", "timed out", "timeout")
 
 
@@ -138,10 +138,10 @@ def gemini_models() -> list[str]:
 
 
 def ask_gemini(question: str, year: int) -> dict:
-    """Ask the first model that is available. If a model is overloaded (503), rate-limited (429)
-    or too slow, move on to the next one instead of waiting."""
+    """Ask the first model that answers. On any API error (404, 429, 503 and so on) or a timeout,
+    move on to the next one."""
     from google import genai
-    from google.genai import types
+    from google.genai import errors, types
 
     # attempts=1 switches off the library's silent retries, which caused waits of several minutes
     # when a model was overloaded. The timeout stops any single call from freezing the page.
@@ -177,10 +177,11 @@ def ask_gemini(question: str, year: int) -> dict:
             )
         except Exception as err:
             message = str(err).lower()
-            if any(code in message for code in RETRYABLE):
+            if isinstance(err, errors.APIError) or any(code in message for code in RETRYABLE):
                 if model not in skipped:
                     skipped.append(model)
-                reasons[model] = next(c for c in RETRYABLE if c in message)
+                reasons[model] = (err.code if isinstance(err, errors.APIError)
+                                  else next(c for c in RETRYABLE if c in message))
                 continue
             raise
         seconds = time.perf_counter() - start
@@ -197,9 +198,9 @@ def ask_gemini(question: str, year: int) -> dict:
             "tokens_total": getattr(usage, "total_token_count", None),
         }
     detail = ", ".join(f"{m}: {reasons[m]}" for m in skipped)
-    raise RuntimeError(f"All configured Gemini models are busy right now ({detail}). "
-                       "503 means Google is overloaded, 429 means the free-tier quota is used up. "
-                       "Wait a minute and try again.")
+    raise RuntimeError(f"No configured Gemini model could answer ({detail}). "
+                       "503 means Google is overloaded, 429 means the free-tier quota is used up, "
+                       "404 means the model is no longer available.")
 
 
 # ---------- page ----------
@@ -255,7 +256,7 @@ with tab_ask:
                 m3.metric("Tokens (in / out)", f"{answer['tokens_in']} / {answer['tokens_out']}")
                 note = f"Answered by {answer['model']}"
                 if answer["skipped"]:
-                    note += f" (skipped as busy: {', '.join(answer['skipped'])})"
+                    note += f" (skipped after errors: {', '.join(answer['skipped'])})"
                 st.caption(note)
                 if len(df) == MAX_ROWS:
                     st.info(f"Only the first {MAX_ROWS} rows are shown.")
